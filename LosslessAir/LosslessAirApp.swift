@@ -423,11 +423,21 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
             if active { armTimeout(12, message: "No ULLA status reply. A busy accessory, missing sibling or controller limitations may be responsible.") }
         } else if phase == .session && type == 4 && bytes.count >= 10 && bytes[4] == 0x37 && bytes[5] == 0 {
             append("RX ULLA status: " + hex(Array(bytes.prefix(10))))
-            let statusCode = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-            if statusCode == 0 {
+            // Opcode 0x37 carries a little-endian 32-bit status.
+            // OpenULLA protocol.md sections 2.5 and 3.5 document 0x1776:
+            // the earbud's sibling transport is not ready. The firmware checks
+            // this before the mode-specific controller setup.
+            let statusCode = UInt32(bytes[6]) | (UInt32(bytes[7]) << 8)
+                | (UInt32(bytes[8]) << 16) | (UInt32(bytes[9]) << 24)
+            switch statusCode {
+            case 0:
                 finish("Accessory accepted session request. Radio and lossless NOT verified.")
-            } else {
-                finish("Accessory refused session: " + String(format: "0x%04x", Int(statusCode)))
+            case 0x1776:
+                append("Handshake succeeded; the AirPods firmware refused the ULLA session because its sibling transport is not ready.")
+                append("Use both earbuds from the same paired set, awake and nearby. If a replacement was fitted, complete pairing with the case first.")
+                finish("Other earbud not ready (0x1776). Connect both AirPods and retry.")
+            default:
+                finish("Accessory refused session: " + String(format: "0x%08x", statusCode))
             }
         }
         // Ignore unrelated accessory payloads; never record private device data.
