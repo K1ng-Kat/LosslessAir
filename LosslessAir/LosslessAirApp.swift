@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import CoreAudio
 import Foundation
@@ -141,12 +142,13 @@ final class Diagnostics: ObservableObject {
 
 struct Dashboard: View {
     @StateObject private var model = Diagnostics()
-    @State private var section = "Overview"
+    @State private var selection: String? = "Overview"
+    private var section: String { selection ?? "Overview" }
     @State private var copied = false
     private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
         NavigationSplitView {
-            List(selection: $section) {
+            List(selection: $selection) {
                 Label("Overview", systemImage: "waveform").tag("Overview")
                 Label("Hardware", systemImage: "cpu").tag("Hardware")
                 Label("Protocol Logs", systemImage: "terminal").tag("Protocol Logs")
