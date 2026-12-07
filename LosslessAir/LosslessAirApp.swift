@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import IOBluetooth
 import AppKit
 import CoreAudio
 import Foundation
@@ -142,6 +143,8 @@ final class Diagnostics: ObservableObject {
 
 struct Dashboard: View {
     @StateObject private var model = Diagnostics()
+    @StateObject private var ulla = ULLAConnection()
+    @State private var confirmExperiment = false
     @State private var selection: String? = "Overview"
     private var section: String { selection ?? "Overview" }
     @State private var copied = false
@@ -150,6 +153,7 @@ struct Dashboard: View {
         NavigationSplitView {
             List(selection: $selection) {
                 Label("Overview", systemImage: "waveform").tag("Overview")
+                Label("Connect", systemImage: "antenna.radiowaves.left.and.right").tag("Connect")
                 Label("Hardware", systemImage: "cpu").tag("Hardware")
                 Label("Protocol Logs", systemImage: "terminal").tag("Protocol Logs")
             }
@@ -169,7 +173,7 @@ struct Dashboard: View {
                                 Image(systemName: "waveform.path").font(.system(size: 34)).foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("Wireless lossless not verified").font(.title2.bold())
-                                    Text("LosslessAir is a research utility. No wireless audio transport has been unlocked yet.")
+                                    Text("Use Connect to attempt a real ULLA session. Lossless audio remains unverified.")
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -190,9 +194,36 @@ struct Dashboard: View {
                                 Label("Connect AirPods and select them as your audio output.", systemImage: "airpodspro")
                                 Label("Play a track, then run diagnostics.", systemImage: "play.circle")
                                 Label("Inspect hardware and ULLA / HRB log messages.", systemImage: "magnifyingglass")
-                                Label("Wireless lossless verification is not implemented.", systemImage: "exclamationmark.circle")
+                                Label("Attempt a real accessory-protocol connection in Connect.", systemImage: "antenna.radiowaves.left.and.right")
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                         }
+                    } else if section == "Connect" {
+                        GroupBox("Experimental connection") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(ulla.status).font(.title3.bold())
+                                Text("This sends a real ULLA session request to your selected, paired AirPods. Audio may briefly disconnect. It does not force a radio mode or establish lossless playback.")
+                                    .foregroundStyle(.secondary)
+                                Picker("AirPods", selection: $ulla.selected) {
+                                    Text("Select connected AirPods").tag("")
+                                    ForEach(ulla.devices) { item in Text(item.name).tag(item.id) }
+                                }.disabled(ulla.active)
+                                HStack {
+                                    Button("Refresh devices") { ulla.refresh() }.disabled(ulla.active)
+                                    Button("Attempt ULLA") { confirmExperiment = true }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(ulla.active || ulla.selected.isEmpty)
+                                    Button("Stop") { ulla.stop() }.disabled(!ulla.active)
+                                }
+                            }.padding(8)
+                        }
+                        GroupBox("Handshake transcript") {
+                            Text(ulla.transcript.isEmpty ? "No live connection attempt yet." : ulla.transcript)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        }
+                        Text("A successful accessory session reply is not a radio-mode switch, an audio stream, or proof of lossless.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text(section == "Hardware" ? "Local system profiler fields. Radio capability does not prove ULLA support." : "Matching bluetoothd messages from the last five minutes. Logs may be redacted or unavailable; no matching lines is not proof of absence.")
                             .foregroundStyle(.secondary)
@@ -222,19 +253,182 @@ struct Dashboard: View {
                     .disabled(model.scanning)
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(model.report, forType: .string)
+                        NSPasteboard.general.setString(model.report + "\n\nULLA attempt:\n" + ulla.transcript, forType: .string)
                         copied = true
                     } label: { Label("Copy Report", systemImage: "doc.on.doc") }
                     .help("Reports may contain personal device names or identifiers. Review before sharing.")
-                    .disabled(model.scannedAt == nil || model.scanning)
+                    .disabled((model.scannedAt == nil && ulla.transcript.isEmpty) || model.scanning)
                 }
             }
         }
+        .onAppear { ulla.refresh() }
         .onReceive(timer) { _ in model.refreshRoute() }
+        .confirmationDialog("Attempt real ULLA session?", isPresented: $confirmExperiment, titleVisibility: .visible) {
+            Button("Attempt session") { ulla.start() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your AirPods may briefly stop playing or disconnect. The experiment automatically closes its channel. Reconnect in System Settings if needed.")
+        }
         .alert("Report copied", isPresented: $copied) {
             Button("OK", role: .cancel) {}
         } message: {
             Text("Review and redact private identifiers before sharing. Nothing was uploaded.")
         }
     }
+}
+
+
+// Real accessory-layer interoperability experiment; wire frames independently
+// implemented from openulla's documented protocol, not a simulated response.
+// https://github.com/mstampfli/openulla/blob/main/docs/protocol.md
+// PSM 0x1001, service 4, open version 1/2, opcode 0x36 mode 0.
+// No controller HCI commands, firmware changes or audio-stream commands are sent.
+final class ULLAConnection: NSObject, ObservableObject {
+    struct Target: Identifiable {
+        let id: String
+        let name: String
+    }
+    @Published var devices: [Target] = []
+    @Published var selected = ""
+    @Published private(set) var active = false
+    @Published private(set) var status = "Ready"
+    @Published private(set) var transcript = ""
+    private enum Phase { case idle, opening, service, session }
+    private var phase: Phase = .idle
+    private var channel: IOBluetoothL2CAPChannel?
+    private var timeout: DispatchWorkItem?
+
+    func refresh() {
+        guard !active else { return }
+        let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        devices = paired.compactMap { d in
+            guard d.isConnected(), let name = d.name, name.localizedCaseInsensitiveContains("AirPods"),
+                  let address = d.addressString else { return nil }
+            return Target(id: address, name: name)
+        }
+        if !devices.contains(where: { $0.id == selected }) { selected = devices.count == 1 ? devices[0].id : "" }
+    }
+
+    func start() {
+        guard !active, devices.contains(where: { $0.id == selected }),
+              let device = IOBluetoothDevice(addressString: selected),
+              device.isPaired(), device.isConnected() else {
+            status = "Connect and select your paired AirPods first."
+            return
+        }
+        transcript = ""
+        active = true
+        phase = .opening
+        status = "Opening accessory channel"
+        append("Opening real L2CAP PSM 0x1001")
+        var newChannel: IOBluetoothL2CAPChannel?
+        let result = device.openL2CAPChannelAsync(&newChannel, withPSM: 0x1001, delegate: self)
+        guard result == 0, let opened = newChannel else {
+            finish("Channel open failed: " + hexStatus(result))
+            return
+        }
+        channel = opened
+        armTimeout(10, message: "No channel-open callback within 10 seconds.")
+    }
+
+    // ObjC selectors match Apple's IOBluetoothL2CAPChannel delegate interface.
+    @objc(l2capChannelOpenComplete:status:)
+    func channelOpened(_ opened: IOBluetoothL2CAPChannel, status result: IOReturn) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active, self.phase == .opening, self.channel === opened else { return }
+            guard result == 0 else { self.finish("L2CAP rejected: " + self.hexStatus(result)); return }
+            self.phase = .service
+            self.status = "Negotiating accessory service 4"
+            self.append("L2CAP open succeeded")
+            self.send([0,0,4,0,1,0,2,0,0,0,0,0,0,0,0,0], label: "Open service")
+            if self.active { self.armTimeout(8, message: "No accepted service-open response within 8 seconds.") }
+        }
+    }
+
+    @objc(l2capChannelData:data:length:)
+    func channelData(_ source: IOBluetoothL2CAPChannel, data pointer: UnsafeMutableRawPointer, length: Int) {
+        guard length > 0, length <= 65535 else { return }
+        let bytes = Array(UnsafeRawBufferPointer(start: pointer, count: length))
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active, self.channel === source else { return }
+            self.receive(bytes)
+        }
+    }
+
+    @objc(l2capChannelClosed:)
+    func channelClosed(_ closed: IOBluetoothL2CAPChannel) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active, self.channel === closed else { return }
+            self.channel = nil
+            self.finish("Accessory closed the channel.")
+        }
+    }
+
+    private func receive(_ bytes: [UInt8]) {
+        guard bytes.count >= 4 else { return }
+        let type = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        let service = UInt16(bytes[2]) | (UInt16(bytes[3]) << 8)
+        guard service == 4 else { return }
+        if phase == .service && type == 1 && bytes.count >= 10 {
+            append("RX service-open reply: " + hex(Array(bytes.prefix(10))))
+            guard bytes[4] == 0 else { finish("Service refused, status " + hex([bytes[4]])); return }
+            phase = .session
+            status = "Requesting ULLA session"
+            append("Service 4 accepted; sending mode 0")
+            send([4,0,4,0,0x36,0,0], label: "Start ULLA session")
+            if active { armTimeout(12, message: "No ULLA status reply. A busy accessory, missing sibling or controller limitations may be responsible.") }
+        } else if phase == .session && type == 4 && bytes.count >= 10 && bytes[4] == 0x37 && bytes[5] == 0 {
+            append("RX ULLA status: " + hex(Array(bytes.prefix(10))))
+            let statusCode = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+            if statusCode == 0 {
+                finish("Accessory accepted session request. Radio and lossless NOT verified.")
+            } else {
+                finish("Accessory refused session: " + String(format: "0x%04x", Int(statusCode)))
+            }
+        }
+        // Ignore unrelated accessory payloads; never record private device data.
+    }
+
+    private func send(_ bytes: [UInt8], label: String) {
+        guard let channel else { finish("No channel available."); return }
+        append("TX " + label + ": " + hex(bytes))
+        var buffer = bytes
+        let result = buffer.withUnsafeMutableBytes { ptr in
+            channel.writeSync(ptr.baseAddress!, length: UInt16(ptr.count))
+        }
+        if result != 0 { finish("Write failed: " + hexStatus(result)) }
+    }
+
+    private func armTimeout(_ seconds: Double, message: String) {
+        timeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active else { return }
+            self.finish(message)
+        }
+        timeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    func stop() { if active { finish("Stopped by user.") } }
+
+    private func finish(_ message: String) {
+        timeout?.cancel()
+        timeout = nil
+        let oldChannel = channel
+        channel = nil
+        phase = .idle
+        active = false
+        status = message
+        append(message)
+        if let oldChannel {
+            _ = oldChannel.close()
+            append("Experimental channel closed; reconnect AirPods if audio was interrupted.")
+        }
+    }
+
+    private func append(_ message: String) {
+        transcript += (transcript.isEmpty ? "" : "\n") + message
+    }
+    private func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", Int($0)) }.joined(separator: " ") }
+    private func hexStatus(_ value: IOReturn) -> String { String(format: "0x%08x", UInt32(bitPattern: value)) }
 }
