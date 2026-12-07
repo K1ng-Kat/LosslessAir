@@ -1,0 +1,55 @@
+#!/bin/zsh
+set -euo pipefail
+repo="${LA_REPO_DIR:-$HOME/Library/Mobile Documents/com~apple~CloudDocs/Documents/LosslessAir}"
+message="la-sync: local changes"
+dry=0
+open_after=0
+while (( $# )); do
+  case "$1" in
+    -m|--message) (( $# >= 2 )) || { print -u2 "Missing commit message"; exit 2; }; message="$2"; shift ;;
+    --message=*) message="${1#*=}" ;;
+    --dry-run) dry=1 ;;
+    --open) open_after=1 ;;
+    --help|-h) print "Usage: la-sync [-m message] [--dry-run] [--open]"; exit 0 ;;
+    *) print -u2 "Unknown option: $1"; exit 2 ;;
+  esac
+  shift
+done
+[[ -e "$repo/.git" ]] || { print -u2 "LosslessAir clone not found: $repo"; exit 1; }
+cd "$repo"
+origin="$(git remote get-url origin)"
+case "$origin" in
+  https://github.com/K1ng-Kat/LosslessAir|https://github.com/K1ng-Kat/LosslessAir.git|git@github.com:K1ng-Kat/LosslessAir.git|ssh://git@github.com/K1ng-Kat/LosslessAir.git) ;;
+  *) print -u2 "Unexpected origin: $origin"; exit 1 ;;
+esac
+branch="$(git branch --show-current)"
+[[ "$branch" == main ]] || { print -u2 "Switch to main before syncing (current: $branch)"; exit 1; }
+print "Project: $PWD"
+print "GitHub: $origin [$branch]"
+if (( dry )); then
+  git status --short --branch
+  print "Dry run: no commits, network requests, or file changes."
+  exit 0
+fi
+for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+  [[ ! -e "$(git rev-parse --git-path "$marker")" ]] || { print -u2 "Resolve the existing Git operation first: $marker"; exit 1; }
+done
+# Fetch before committing so offline/auth failures do not create extra commits.
+git fetch origin main
+git add -A
+if ! git diff --cached --quiet; then
+  git commit -m "$message"
+else
+  print "No local changes to commit."
+fi
+if ! git rebase origin/main; then
+  print -u2 "Rebase stopped. Resolve conflicts and run git rebase --continue, or git rebase --abort. No force push was attempted."
+  exit 1
+fi
+git push origin main
+print "GitHub sync complete. macOS manages iCloud uploads separately."
+# Refresh installed command if it differs, without needing sudo on every sync.
+if [[ -x /usr/local/bin/la-sync ]] && ! cmp -s scripts/la-sync /usr/local/bin/la-sync; then
+  print "Sync script updated. Run: sudo install -m 755 scripts/la-sync /usr/local/bin/la-sync"
+fi
+if (( open_after )); then open LosslessAir.xcodeproj; fi

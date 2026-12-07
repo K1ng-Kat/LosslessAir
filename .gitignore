@@ -1,0 +1,15 @@
+# Xcode / macOS
+.DS_Store
+DerivedData/
+build/
+.build/
+xcuserdata/
+*.xcuserstate
+*.xcresult
+# Local diagnostic data
+Diagnostics/
+*.log
+*.pcap
+*.pcapng
+*.pklg
+.env
