@@ -201,7 +201,7 @@ struct Dashboard: View {
                         GroupBox("Experimental connection") {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text(ulla.status).font(.title3.bold())
-                                Text("This reconnects your selected paired AirPods and attempts a real ULLA session during connection establishment. Audio will briefly stop. It does not force a radio mode or establish lossless playback.")
+                                Text("This reconnects your selected paired AirPods and attempts a real ULLA session during connection establishment. Audio will briefly stop. It does not force a radio mode or establish lossless playback. The synchronous Bluetooth API may briefly pause the interface during each attempt.")
                                     .foregroundStyle(.secondary)
                                 Picker("AirPods", selection: $ulla.selected) {
                                     Text("Select paired AirPods").tag("")
@@ -283,7 +283,7 @@ struct Dashboard: View {
 // https://github.com/mstampfli/openulla/blob/main/docs/protocol.md
 // PSM 0x1001, service 4, open version 1/2, opcode 0x36 mode 0.
 // No controller HCI commands, firmware changes or audio-stream commands are sent.
-final class ULLAConnection: NSObject, ObservableObject {
+final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelDelegate {
     struct Target: Identifiable {
         let id: String
         let name: String
@@ -323,7 +323,11 @@ final class ULLAConnection: NSObject, ObservableObject {
         target = device
         attemptID = UUID()
         openAttempts = 0
-        reconnectAndOpen()
+        let id = attemptID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.active, self.attemptID == id else { return }
+            self.reconnectAndOpen()
+        }
     }
 
     // A documented macOS interoperability observation: accessory-channel opens
@@ -331,54 +335,34 @@ final class ULLAConnection: NSObject, ObservableObject {
     // https://github.com/BorgoGustavo/airpods-ctl/blob/master/docs/aap-protocol-notes.md
     private func reconnectAndOpen() {
         guard active, let device = target else { return }
-        phase = .reconnecting
-        status = "Preparing a fresh Bluetooth connection"
+        phase = .opening
+        openAttempts += 1
+        status = "Opening accessory channel (attempt \(openAttempts) of 6)"
+        append("Attempt \(openAttempts): initially connected = \(device.isConnected())")
         if device.isConnected() {
             let result = device.closeConnection()
-            append("Requested AirPods disconnect: " + hexStatus(result))
-            guard result == 0 else { finish("Could not disconnect. Disconnect AirPods manually and retry."); return }
+            append("Disconnect request: " + hexStatus(result))
+            guard result == 0 else { finish("Could not disconnect; disconnect manually and retry."); return }
         }
-        waitForDisconnect(id: attemptID, remaining: 30)
-    }
-
-    private func waitForDisconnect(id: UUID, remaining: Int) {
-        guard active, id == attemptID, phase == .reconnecting, let device = target else { return }
-        if !device.isConnected() {
-            append("Baseband disconnected; opening accessory channel before normal audio reconnect.")
-            openChannel(device)
-        } else if remaining > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.waitForDisconnect(id: id, remaining: remaining - 1)
-            }
-        } else {
-            finish("Could not observe a disconnected link. Disconnect AirPods manually, then try again.")
-        }
-    }
-
-    private func openChannel(_ device: IOBluetoothDevice) {
-        phase = .opening
-        status = "Opening accessory channel"
-        openAttempts += 1
-        append("L2CAP PSM 0x1001 — attempt " + String(openAttempts))
-        var newChannel: IOBluetoothL2CAPChannel?
-        let result = device.openL2CAPChannelAsync(&newChannel, withPSM: 0x1001, delegate: self)
-        append("Open submission: " + hexStatus(result))
-        guard result == 0, let opened = newChannel else {
-            retryOpen("Channel open submission failed: " + hexStatus(result))
+        // The synchronous API returns the actual completion status. Start it
+        // immediately after closeConnection rather than waiting for an ACL poll:
+        // the system's own automatic reconnect can otherwise win the race.
+        var candidate: IOBluetoothL2CAPChannel?
+        let began = Date()
+        let result = device.openL2CAPChannelSync(&candidate, withPSM: 0x1001, delegate: self)
+        append("Synchronous L2CAP result: " + hexStatus(result) +
+               String(format: " (%.2f s)", Date().timeIntervalSince(began)))
+        guard result == 0, let opened = candidate else {
+            if let candidate { _ = candidate.close() }
+            retryOpen("Open did not complete successfully.")
             return
         }
         channel = opened
-        let delegateResult = opened.setDelegate(self)
-        append("Delegate registration: " + hexStatus(delegateResult))
-        guard delegateResult == 0 else { retryOpen("Delegate registration failed."); return }
-        let id = attemptID
-        timeout?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.active, self.attemptID == id, self.phase == .opening else { return }
-            self.retryOpen("No channel-open callback.")
-        }
-        timeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+        phase = .service
+        status = "Negotiating accessory service 4"
+        append("L2CAP open succeeded; outgoing MTU: \(opened.outgoingMTU)")
+        send([0,0,4,0,1,0,2,0,0,0,0,0,0,0,0,0], label: "Open service")
+        if active { armTimeout(8, message: "No accepted service-open response within 8 seconds.") }
     }
 
     private func retryOpen(_ reason: String) {
@@ -389,34 +373,26 @@ final class ULLAConnection: NSObject, ObservableObject {
         phase = .reconnecting
         if let abandoned { _ = abandoned.close() }
         append(reason)
-        guard openAttempts < 3 else {
-            finish("Three fresh-connection attempts failed. No ULLA command was sent.")
+        guard openAttempts < 6 else {
+            finish("Six synchronous attempts failed. No ULLA command was sent. Check Bluetooth permission and try with the Mac disconnected and AirPods awake.")
             return
         }
         let id = attemptID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, self.active, self.attemptID == id else { return }
             self.reconnectAndOpen()
         }
     }
 
-    // ObjC selectors match Apple's IOBluetoothL2CAPChannel delegate interface.
-    @objc(l2capChannelOpenComplete:status:)
-    func channelOpened(_ opened: IOBluetoothL2CAPChannel, status result: IOReturn) {
+    func l2capChannelOpenComplete(_ opened: IOBluetoothL2CAPChannel!, status result: IOReturn) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, self.phase == .opening, self.channel === opened else { return }
-            guard result == 0 else { self.retryOpen("L2CAP rejected: " + self.hexStatus(result)); return }
-            self.phase = .service
-            self.status = "Negotiating accessory service 4"
-            self.append("L2CAP open succeeded")
-            self.send([0,0,4,0,1,0,2,0,0,0,0,0,0,0,0,0], label: "Open service")
-            if self.active { self.armTimeout(8, message: "No accepted service-open response within 8 seconds.") }
+            guard let self, self.active, let opened, self.channel === opened else { return }
+            self.append("Open delegate callback: " + self.hexStatus(result))
         }
     }
 
-    @objc(l2capChannelData:data:length:)
-    func channelData(_ source: IOBluetoothL2CAPChannel, data pointer: UnsafeMutableRawPointer, length: Int) {
-        guard length > 0, length <= 65535 else { return }
+    func l2capChannelData(_ source: IOBluetoothL2CAPChannel!, data pointer: UnsafeMutableRawPointer!, length: Int) {
+        guard let source, let pointer, length > 0, length <= 65535 else { return }
         let bytes = Array(UnsafeRawBufferPointer(start: pointer, count: length))
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active, self.channel === source else { return }
@@ -424,13 +400,11 @@ final class ULLAConnection: NSObject, ObservableObject {
         }
     }
 
-    @objc(l2capChannelClosed:)
-    func channelClosed(_ closed: IOBluetoothL2CAPChannel) {
+    func l2capChannelClosed(_ closed: IOBluetoothL2CAPChannel!) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, self.channel === closed else { return }
+            guard let self, self.active, let closed, self.channel === closed else { return }
             self.channel = nil
-            if self.phase == .opening { self.retryOpen("Channel closed during opening.") }
-            else { self.finish("Accessory closed the channel.") }
+            self.finish("Accessory closed the channel.")
         }
     }
 
