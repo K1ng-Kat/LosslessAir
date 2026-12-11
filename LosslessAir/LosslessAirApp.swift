@@ -294,13 +294,17 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
     @Published private(set) var active = false
     @Published private(set) var status = "Ready"
     @Published private(set) var transcript = ""
-    private enum Phase { case idle, reconnecting, opening, service, session }
+    private enum Phase { case idle, reconnecting, opening, service, settling, session, observing }
     private var phase: Phase = .idle
     private var channel: IOBluetoothL2CAPChannel?
     private var timeout: DispatchWorkItem?
     private var target: IOBluetoothDevice?
     private var attemptID = UUID()
     private var openAttempts = 0
+    private var sessionSentAt: Date?
+    private var closePending = false
+    private var accepted = false
+    private var incomingPackets = 0
 
     func refresh() {
         guard !active else { return }
@@ -331,6 +335,10 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
         target = device
         attemptID = UUID()
         openAttempts = 0
+        sessionSentAt = nil
+        closePending = false
+        accepted = false
+        incomingPackets = 0
         let id = attemptID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, self.active, self.attemptID == id else { return }
@@ -437,44 +445,99 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
     func l2capChannelClosed(_ closed: IOBluetoothL2CAPChannel!) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active, let closed, self.channel === closed else { return }
-            self.channel = nil
-            self.finish("Accessory closed the channel.")
+            guard !self.closePending else { return }
+            self.closePending = true
+            let elapsed = self.sessionSentAt.map { String(format: "%.3f s after start", Date().timeIntervalSince($0)) } ?? "before start"
+            self.append("L2CAP close callback: \(elapsed); baseband connected = \(self.target?.isConnected() ?? false)")
+            self.timeout?.cancel()
+            let id = self.attemptID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self, self.active, self.attemptID == id, self.closePending else { return }
+                self.channel = nil
+                if self.accepted {
+                    self.finish("Accessory accepted ULLA request, then the channel closed. Radio and lossless NOT verified.")
+                } else if self.sessionSentAt != nil {
+                    self.finish("Channel closed after ULLA request without a status reply. Cause unconfirmed; inspect Bluetooth logs.")
+                } else {
+                    self.finish("Channel closed before ULLA request. No session command sent.")
+                }
+            }
         }
     }
 
     private func receive(_ bytes: [UInt8]) {
         guard bytes.count >= 4 else { return }
+        incomingPackets += 1
         let type = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
         let service = UInt16(bytes[2]) | (UInt16(bytes[3]) << 8)
-        guard service == 4 else { return }
-        if phase == .service && type == 1 && bytes.count >= 10 {
+        if phase == .service && type == 1 && service == 4 && bytes.count >= 10 {
             append("RX service-open reply: " + hex(Array(bytes.prefix(10))))
             guard bytes[4] == 0 else { finish("Service refused, status " + hex([bytes[4]])); return }
-            phase = .session
-            status = "Requesting ULLA session"
-            append("Service 4 accepted; sending mode 0")
-            send([4,0,4,0,0x36,0,0], label: "Start ULLA session")
-            if active { armTimeout(12, message: "No ULLA status reply. A busy accessory, missing sibling or controller limitations may be responsible.") }
-        } else if phase == .session && type == 4 && bytes.count >= 10 && bytes[4] == 0x37 && bytes[5] == 0 {
-            append("RX ULLA status: " + hex(Array(bytes.prefix(10))))
-            // Opcode 0x37 carries a little-endian 32-bit status.
-            // OpenULLA protocol.md sections 2.5 and 3.5 document 0x1776:
-            // the earbud's sibling transport is not ready. The firmware checks
-            // this before the mode-specific controller setup.
-            let statusCode = UInt32(bytes[6]) | (UInt32(bytes[7]) << 8)
-                | (UInt32(bytes[8]) << 16) | (UInt32(bytes[9]) << 24)
-            switch statusCode {
-            case 0:
-                finish("Accessory accepted session request. Radio and lossless NOT verified.")
-            case 0x1776:
-                append("Handshake succeeded; the AirPods firmware refused the ULLA session because its sibling transport is not ready.")
-                append("Use both earbuds from the same paired set, awake and nearby. If a replacement was fitted, complete pairing with the case first.")
-                finish("Other earbud not ready (0x1776). Connect both AirPods and retry.")
-            default:
-                finish("Accessory refused session: " + String(format: "0x%08x", statusCode))
+            guard !closePending else { return }
+            phase = .settling
+            timeout?.cancel()
+            status = "Accessory service accepted; allowing initialization"
+            append("Service 4 accepted. Waiting 2 seconds before mode 0 (matching the upstream probe's default open wait).")
+            let id = attemptID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.active, self.attemptID == id, self.phase == .settling, !self.closePending else { return }
+                guard self.target?.isConnected() == true else {
+                    self.finish("Baseband disconnected before ULLA start. No session command sent.")
+                    return
+                }
+                self.phase = .session
+                self.status = "Requesting ULLA session"
+                self.sessionSentAt = Date()
+                self.append("Baseband connected; sending mode 0.")
+                self.send([4,0,4,0,0x36,0,0], label: "Start ULLA session")
+                if self.active && !self.closePending {
+                    self.armTimeout(12, message: "No ULLA status reply within 12 seconds. No lossless connection verified.")
+                }
+            }
+            return
+        }
+
+        // Inspect possible coalesced status signatures without logging unrelated
+        // payloads. Embedded signatures are not verified frame boundaries.
+        let signature: [UInt8] = [4,0,4,0,0x37,0]
+        if bytes.count >= 10 {
+            for offset in 0...(bytes.count - 10) {
+                guard bytes[offset..<(offset+6)].elementsEqual(signature) else { continue }
+                let frame = Array(bytes[offset..<(offset+10)])
+                let code = UInt32(frame[6]) | (UInt32(frame[7]) << 8)
+                    | (UInt32(frame[8]) << 16) | (UInt32(frame[9]) << 24)
+                if phase != .session {
+                    append("Status-like notification outside request window (offset \(offset)); not counted as a reply.")
+                    continue
+                }
+                if offset != 0 {
+                    append("Embedded status-like signature at offset \(offset): " + String(format: "0x%08x", code) + " (unconfirmed frame boundary)")
+                    continue
+                }
+                append("RX ULLA status: " + hex(frame))
+                switch code {
+                case 0:
+                    accepted = true
+                    phase = .observing
+                    status = "Session request accepted — observing radio"
+                    append("Accessory status 0 received. Keeping channel open for 20 seconds; no stream or controller commands sent.")
+                    if !closePending {
+                        armTimeout(20, message: "Accessory accepted ULLA request. Controller transition and lossless audio remain unverified.")
+                    }
+                case 0x1776:
+                    finish("Other earbud not ready (0x1776). Connect both AirPods and retry.")
+                default:
+                    finish("Accessory refused session: " + String(format: "0x%08x", code))
+                }
+                return
             }
         }
-        // Ignore unrelated accessory payloads; never record private device data.
+        if type == 4 && service == 4 && bytes.count >= 6 {
+            let opcode = UInt16(bytes[4]) | (UInt16(bytes[5]) << 8)
+            append("RX accessory notification opcode " + String(format: "0x%04x", Int(opcode)) + " (\(bytes.count) bytes; payload omitted)")
+        } else {
+            append("RX packet (\(bytes.count) bytes; payload omitted)")
+        }
     }
 
     private func send(_ bytes: [UInt8], label: String) {
@@ -484,6 +547,7 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
         let result = buffer.withUnsafeMutableBytes { ptr in
             channel.writeSync(ptr.baseAddress!, length: UInt16(ptr.count))
         }
+        append("TX result: " + hexStatus(result))
         if result != 0 { finish("Write failed: " + hexStatus(result)) }
     }
 
@@ -505,6 +569,8 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
         let oldChannel = channel
         channel = nil
         phase = .idle
+        closePending = false
+        append("Received packets: \(incomingPackets)")
         target = nil
         attemptID = UUID()
         active = false
