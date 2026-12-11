@@ -201,11 +201,11 @@ struct Dashboard: View {
                         GroupBox("Experimental connection") {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text(ulla.status).font(.title3.bold())
-                                Text("This reconnects your selected paired AirPods and attempts a real ULLA session during connection establishment. Audio will briefly stop. It does not force a radio mode or establish lossless playback. The synchronous Bluetooth API may briefly pause the interface during each attempt.")
+                                Text("This reconnects your selected paired AirPods and attempts a real ULLA session during connection establishment. Audio will briefly stop. It does not force a radio mode or establish lossless playback. Connect your AirPods normally before starting. The synchronous Bluetooth API may pause the interface for up to 20 seconds; a connection timeout stops the experiment immediately.")
                                     .foregroundStyle(.secondary)
                                 Picker("AirPods", selection: $ulla.selected) {
                                     Text("Select paired AirPods").tag("")
-                                    ForEach(ulla.devices) { item in Text(item.name).tag(item.id) }
+                                    ForEach(ulla.devices) { item in Text(item.name + (item.connected ? " — Connected" : " — Disconnected")).tag(item.id) }
                                 }.disabled(ulla.active)
                                 HStack {
                                     Button("Refresh devices") { ulla.refresh() }.disabled(ulla.active)
@@ -287,6 +287,7 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
     struct Target: Identifiable {
         let id: String
         let name: String
+        let connected: Bool
     }
     @Published var devices: [Target] = []
     @Published var selected = ""
@@ -307,7 +308,7 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
         devices = paired.compactMap { d in
             guard let name = d.name, name.localizedCaseInsensitiveContains("AirPods"),
                   let address = d.addressString else { return nil }
-            return Target(id: address, name: name)
+            return Target(id: address, name: name, connected: d.isConnected())
         }
         if !devices.contains(where: { $0.id == selected }) { selected = devices.count == 1 ? devices[0].id : "" }
     }
@@ -319,6 +320,13 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
             return
         }
         transcript = ""
+        guard device.isConnected() else {
+            status = "AirPods are not connected to this Mac."
+            append("Preflight stopped: selected paired device is disconnected. No L2CAP request sent.")
+            append("Wear the AirPods, connect them in System Settings > Bluetooth, then refresh devices and retry.")
+            refresh()
+            return
+        }
         active = true
         target = device
         attemptID = UUID()
@@ -335,9 +343,13 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
     // https://github.com/BorgoGustavo/airpods-ctl/blob/master/docs/aap-protocol-notes.md
     private func reconnectAndOpen() {
         guard active, let device = target else { return }
+        guard device.isConnected() else {
+            waitForNormalConnection(id: attemptID, remaining: 20)
+            return
+        }
         phase = .opening
         openAttempts += 1
-        status = "Opening accessory channel (attempt \(openAttempts) of 6)"
+        status = "Opening accessory channel (attempt \(openAttempts) of 3)"
         append("Attempt \(openAttempts): initially connected = \(device.isConnected())")
         if device.isConnected() {
             let result = device.closeConnection()
@@ -354,6 +366,10 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
                String(format: " (%.2f s)", Date().timeIntervalSince(began)))
         guard result == 0, let opened = candidate else {
             if let candidate { _ = candidate.close() }
+            if UInt32(bitPattern: result) == 0xe00002d6 {
+                finish("Bluetooth connection timed out (0xe00002d6). No ULLA command sent. Reconnect the AirPods normally before retrying.")
+                return
+            }
             retryOpen("Open did not complete successfully.")
             return
         }
@@ -373,14 +389,32 @@ final class ULLAConnection: NSObject, ObservableObject, IOBluetoothL2CAPChannelD
         phase = .reconnecting
         if let abandoned { _ = abandoned.close() }
         append(reason)
-        guard openAttempts < 6 else {
-            finish("Six synchronous attempts failed. No ULLA command was sent. Check Bluetooth permission and try with the Mac disconnected and AirPods awake.")
+        guard openAttempts < 3 else {
+            finish("Three synchronous attempts failed. No ULLA command was sent. Reconnect AirPods normally and check Bluetooth permission.")
             return
         }
         let id = attemptID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, self.active, self.attemptID == id else { return }
-            self.reconnectAndOpen()
+            self.waitForNormalConnection(id: id, remaining: 20)
+        }
+    }
+
+    private func waitForNormalConnection(id: UUID, remaining: Int) {
+        guard active, attemptID == id, let device = target else { return }
+        if device.isConnected() {
+            append("Normal Bluetooth connection restored; retrying accessory channel.")
+            reconnectAndOpen()
+            return
+        }
+        phase = .reconnecting
+        status = "Waiting for AirPods to reconnect normally"
+        guard remaining > 0 else {
+            finish("AirPods did not reconnect within five seconds. Connect them in Bluetooth settings and retry. No ULLA command sent.")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.waitForNormalConnection(id: id, remaining: remaining - 1)
         }
     }
 
